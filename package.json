@@ -25,7 +25,19 @@
     "vue-i18n-extract": "vue-i18n-extract report --ci",
     "remove-unused-i18n": "vue-i18n-extract --remove",
     "test": "vitest run",
-    "e2e": "playwright test -c e2e"
+    "e2e": "playwright test -c e2e",
+    "spin:env": "node scripts/spin-env.mjs",
+    "spin:build": "spin build",
+    "spin:up": "spin build && spin up",
+    "test:spin": "vitest run src/shared/spin-env.test.js scripts/lib/deploy-config.test.js",
+    "test:deploy": "vitest run scripts/lib/deploy-config.test.js && node scripts/validate-deploy.mjs && node scripts/validate-netbird.mjs --offline",
+    "validate:deploy": "node scripts/validate-deploy.mjs",
+    "validate:netbird": "node scripts/validate-netbird.mjs",
+    "ensure:netbird-ingress": "node scripts/ensure-netbird-ingress-host.mjs",
+    "expose:netbird": "node scripts/expose-aralez-via-netbird.mjs",
+    "smoke:deploy": "node scripts/smoke-deploy.mjs",
+    "expose:aralez": "node scripts/expose-aralez-via-router.mjs",
+    "e2e:spin": "playwright test -c e2e/spin"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
@@ -61,6 +73,7 @@
     "xss-filters": "1.2.7"
   },
   "devDependencies": {
+    "@1password/sdk": "^0.6.0",
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.65.1",
     "@vitejs/plugin-vue": "6.0.11",

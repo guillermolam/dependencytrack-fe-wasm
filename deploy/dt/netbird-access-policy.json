@@ -1,0 +1,19 @@
+{
+  "description": "Allow peers to reach Aralez Ingress (Dependency-Track API) on the host peer when Peer Expose is unavailable. Create under Networking → Access Control → Policies. Remove or tighten the Default policy so this restriction takes effect.",
+  "destinationGroups": ["dt-api-hosts"],
+  "name": "Clients to DT API host",
+  "notes": [
+    "Fermyon SPA requires NetBird Reverse Proxy HTTPS (task dt:netbird-proxy / expose-aralez-via-netbird.mjs), not this mesh ACL alone.",
+    "Traffic path (mesh peers): NetBird peer → :18080 → kubectl port-forward Aralez → Ingress → DT api-server:8080.",
+    "Traffic path (Fermyon): Browser → https://*.proxy.netbird.io → WireGuard → peer:18080 → Aralez → DT.",
+    "Do not enable NetBird Reverse Proxy SSO on the DT API service (breaks SPA XHR); use Spin oidc_* + DT IdP.",
+    "task dt:netbird applies Ingress dtrack-api-netbird for Host: <peer FQDN>.",
+    "Put the OrbStack/NetBird host peer in group dt-api-hosts for mesh-only ACL.",
+    "Start the bind with: task dt:forward-netbird",
+    "Enable Peer Expose (Settings → Clients) + NETBIRD_API_TOKEN for permanent Reverse Proxy.",
+    "Alternative WAN path: task router:expose-aralez APPLY=true (Orbi; still HTTP)."
+  ],
+  "ports": ["18080"],
+  "protocol": "TCP",
+  "sourceGroups": ["all"]
+}

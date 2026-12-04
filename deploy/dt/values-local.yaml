@@ -1,0 +1,192 @@
+# Local OrbStack values for Dependency-Track apiserver (+ bundled Postgres).
+# Frontend is disabled: the SPA runs on Fermyon Cloud.
+#
+# Auth model (CKS / production-audit):
+#   - Browser OIDC (PKCE) against your IdP; register YubiKey as a FIDO2 passkey
+#     on the IdP (ykman fido) — do not paste vault passwords into agent sessions.
+#   - DT validates ID tokens with DT_OIDC_* (same client id as the SPA).
+#   - CORS allowlist is the Fermyon SPA origin only (no *).
+#   - Apply OIDC with: task dt:fermyon-oidc OIDC_ISSUER=... OIDC_CLIENT_ID=...
+#     after creating a public OIDC client + redirect
+#     https://dependencytrack-yhmsdrfu.fermyon.app/static/oidc-callback.html
+---
+database:
+  jdbcUrl: 'jdbc:postgresql://postgres.{{ .Release.Namespace }}.svc.cluster.local:5432/dtrack'
+  username: 'dtrack'
+  password: 'dtrack'
+
+secretManagement:
+  database:
+    kek:
+      # DO NOT USE IN PRODUCTION (public fixture from chart quickstart).
+      value: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+
+fileStorage:
+  provider: local
+  local:
+    size: 2Gi
+    accessModes:
+      - ReadWriteOnce
+
+apiServer:
+  topology: monolith
+  initContainers:
+    - name: wait-for-postgres
+      image: postgres:14-alpine
+      command:
+        - sh
+        - -c
+        - |
+          until pg_isready -h postgres.{{ .Release.Namespace }}.svc.cluster.local -p 5432; do
+            echo "waiting for postgres"
+            sleep 2
+          done
+  # Fermyon SPA → NetBird Reverse Proxy → Aralez → apiserver
+  extraEnv:
+    - name: DT_CORS_ENABLED
+      value: 'true'
+    - name: DT_CORS_ALLOWED_ORIGINS
+      value: 'https://dependencytrack-yhmsdrfu.fermyon.app'
+    - name: DT_CORS_ALLOWED_METHODS
+      value: 'GET,POST,PUT,DELETE,OPTIONS'
+    - name: DT_CORS_ALLOWED_HEADERS
+      value: 'Authorization,Content-Type,X-Requested-With,Accept,Origin'
+    - name: DT_CORS_EXPOSED_HEADERS
+      value: 'Authorization,Content-Type'
+    # Populated when secret dtrack-oidc exists (task dt:oidc-apply).
+    # Until then OIDC stays off and the SPA shows local login.
+    - name: DT_OIDC_ENABLED
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: enabled
+          optional: true
+    - name: DT_OIDC_ISSUER
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: issuer
+          optional: true
+    - name: DT_OIDC_CLIENT_ID
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: client-id
+          optional: true
+    - name: DT_OIDC_USERNAME_CLAIM
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: username-claim
+          optional: true
+    - name: DT_OIDC_USER_PROVISIONING
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: user-provisioning
+          optional: true
+    - name: DT_OIDC_TEAM_SYNCHRONIZATION
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: team-synchronization
+          optional: true
+    - name: DT_OIDC_TEAMS_CLAIM
+      valueFrom:
+        secretKeyRef:
+          name: dtrack-oidc
+          key: teams-claim
+          optional: true
+  web:
+    replicaCount: 1
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        memory: 1Gi
+
+frontend:
+  enabled: false
+
+extraObjects:
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: postgres
+      namespace: '{{ .Release.Namespace }}'
+      labels:
+        app.kubernetes.io/instance: '{{ .Release.Name }}'
+        app.kubernetes.io/component: postgres
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/instance: '{{ .Release.Name }}'
+          app.kubernetes.io/component: postgres
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/instance: '{{ .Release.Name }}'
+            app.kubernetes.io/component: postgres
+        spec:
+          securityContext:
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: postgres
+              image: postgres:18-alpine
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ['ALL']
+                # postgres image needs writable FS for data dir
+                readOnlyRootFilesystem: false
+                runAsNonRoot: true
+                runAsUser: 999
+                seccompProfile:
+                  type: RuntimeDefault
+              env:
+                - name: POSTGRES_DB
+                  value: dtrack
+                - name: POSTGRES_USER
+                  value: dtrack
+                - name: POSTGRES_PASSWORD
+                  value: dtrack
+              ports:
+                - name: postgres
+                  containerPort: 5432
+                  protocol: TCP
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  memory: 1Gi
+              readinessProbe:
+                exec:
+                  command: ['pg_isready', '-U', 'dtrack']
+                initialDelaySeconds: 5
+                periodSeconds: 5
+              livenessProbe:
+                exec:
+                  command: ['pg_isready', '-U', 'dtrack']
+                initialDelaySeconds: 15
+                periodSeconds: 20
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: postgres
+      namespace: '{{ .Release.Namespace }}'
+      labels:
+        app.kubernetes.io/instance: '{{ .Release.Name }}'
+        app.kubernetes.io/component: postgres
+    spec:
+      type: ClusterIP
+      selector:
+        app.kubernetes.io/instance: '{{ .Release.Name }}'
+        app.kubernetes.io/component: postgres
+      ports:
+        - port: 5432
+          targetPort: 5432

@@ -1,0 +1,51 @@
+# Local OrbStack values for Aralez ingress controller.
+# Chart: https://github.com/sadoyan/aralez/tree/main/charts/aralez
+# Docs: https://aralez.rs/docs/kubernetes/
+# Image releases: https://github.com/sadoyan/aralez/releases
+---
+replicaCount: 1
+
+image:
+  repository: ghcr.io/sadoyan/aralez
+  pullPolicy: IfNotPresent
+  # Pin to a published release (chart appVersion may lag).
+  tag: '0.96.1'
+
+ingressClass: aralez
+ingressClassResource:
+  enabled: true
+  controllerValue: aralez.proxy/ingress-controller
+
+# Container listen ports (Service maps 80/443 → these).
+hostPort:
+  enabled: false
+  ports:
+    http: 8080
+    https: 8443
+
+service:
+  # OrbStack assigns a reachable LB IP / *.orb.local hostname.
+  type: LoadBalancer
+  annotations: {}
+  ipFamilies: [IPv4]
+
+upstreams:
+  rate_limit: 500000
+  x4xx_limit: 100000
+  # Browser → Aralez is HTTP on local OrbStack; upstream TLS is auto-detected.
+  # Public NetBird Reverse Proxy terminates TLS; DT_CORS_* owns CORS (no * here).
+  to_https: false
+  server_headers:
+    - 'X-Forwarded-Proto:https'
+    - 'X-Content-Type-Options:nosniff'
+    - 'X-Frame-Options:DENY'
+    - 'Referrer-Policy:no-referrer'
+  client_headers: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: '1'
+    memory: 512Mi

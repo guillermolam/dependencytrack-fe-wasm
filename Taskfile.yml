@@ -1,0 +1,501 @@
+# Local Dependency-Track on OrbStack via Aralez Ingress (+ NetBird / router-cli publish).
+# Usage:
+#   task dt:up                 # DT + Aralez ingress, wait for probes
+#   task aralez:install        # install Aralez ingress controller
+#   task dt:ingress            # apply DT API Ingress
+#   task dt:ingress-url        # local/OrbStack API base URL
+#   task dt:forward-netbird    # bind Aralez :80 on 0.0.0.0:DT_API_PORT for mesh/proxy
+#   task dt:netbird-proxy      # permanent NetBird Reverse Proxy HTTPS (needs NETBIRD_API_TOKEN)
+#   task dt:netbird            # ensure Ingress Host + reverse-proxy/mesh publish
+#   task router:expose-aralez  # Orbi WAN→LAN→Aralez NodePort (router-cli)
+#   task dt:publish            # NetBird + reverse-proxy + Fermyon hints
+#   task dt:fermyon            # set Fermyon api_base_url (HTTPS reverse-proxy URL)
+#   task dt:fermyon-oidc       # set Spin oidc_* vars (IdP) + print redirect URI
+#   task dt:oidc-apply         # K8s dtrack-oidc Secret + Spin oidc_* (needs live IdP)
+#   task dt:harden             # NetworkPolicies + re-apply ingress/values CORS allowlist
+#   task dt:yubikey-ready      # ykman FIDO2 readiness (prefer passkey over vault passwords)
+#   task dt:oidc-idp-proxy     # ensure Casdoor IdP is on public HTTPS (validate or NetBird expose)
+#   task dt:casdoor-up         # apply deploy/casdoor + NetBird public HTTPS + discovery check
+#   task dt:casdoor-forward    # bind Casdoor on 0.0.0.0:8000 for NetBird IdP proxy
+#   task dt:probe-login        # real login + /user/self + /project (dtrack CLI probe)
+#   task dt:cli                # node scripts/dtrack-cli.mjs <cmd>
+#   task dt:down               # uninstall
+version: '3'
+
+vars:
+  KUBE_CONTEXT: '{{.KUBE_CONTEXT | default "orbstack"}}'
+  DT_NAMESPACE: '{{.DT_NAMESPACE | default "dtrack"}}'
+  DT_RELEASE: '{{.DT_RELEASE | default "dtrack"}}'
+  DT_CHART: '{{.DT_CHART | default "oci://ghcr.io/dependencytrack/helm-charts/dependency-track"}}'
+  DT_VALUES: '{{.DT_VALUES | default "deploy/dt/values-local.yaml"}}'
+  DT_INGRESS: '{{.DT_INGRESS | default "deploy/dt/ingress-aralez.yaml"}}'
+  ARALEZ_NAMESPACE: '{{.ARALEZ_NAMESPACE | default "aralez"}}'
+  ARALEZ_RELEASE: '{{.ARALEZ_RELEASE | default "aralez"}}'
+  ARALEZ_VALUES: '{{.ARALEZ_VALUES | default "deploy/aralez/values-local.yaml"}}'
+  ARALEZ_REPO: '{{.ARALEZ_REPO | default "https://github.com/sadoyan/aralez.git"}}'
+  ARALEZ_CACHE: '{{.ARALEZ_CACHE | default ".cache/aralez"}}'
+  # Host ports for kubectl port-forward (matches e2e/compose local ports).
+  DT_API_PORT: '{{.DT_API_PORT | default "18080"}}'
+  DT_MGMT_PORT: '{{.DT_MGMT_PORT | default "19000"}}'
+  FERMYON_APP: '{{.FERMYON_APP | default "dependencytrack"}}'
+  # Prefer: task dt:ingress-url then task dt:fermyon API_BASE_URL=...
+  API_BASE_URL: '{{.API_BASE_URL | default ""}}'
+  INGRESS_HOST: '{{.INGRESS_HOST | default "dtrack-api.orb.local"}}'
+
+tasks:
+  default:
+    desc: List Dependency-Track local tasks
+    cmds:
+      - task --list
+
+  dt:check:
+    desc: Verify OrbStack kubectl context, helm, and optional netbird
+    cmds:
+      - |
+        set -euo pipefail
+        kubectl config use-context "{{.KUBE_CONTEXT}}" >/dev/null
+        echo "context=$(kubectl config current-context)"
+        kubectl get nodes
+        helm version --short
+        command -v netbird >/dev/null && netbird status || echo "netbird: not installed (needed for task dt:netbird)"
+
+  dt:ns:
+    desc: Create the Dependency-Track namespace
+    deps: [dt:check]
+    cmds:
+      - kubectl create namespace "{{.DT_NAMESPACE}}" --dry-run=client -o yaml | kubectl apply -f -
+
+  dt:install:
+    desc: Helm install/upgrade Dependency-Track (apiserver + Postgres, no frontend)
+    deps: [dt:ns]
+    cmds:
+      - |
+        set -euo pipefail
+        helm upgrade --install "{{.DT_RELEASE}}" "{{.DT_CHART}}" \
+          --namespace "{{.DT_NAMESPACE}}" \
+          --create-namespace \
+          -f "{{.DT_VALUES}}" \
+          --wait=false \
+          --timeout 15m
+        echo "Release {{.DT_RELEASE}} applied in {{.DT_NAMESPACE}}"
+
+  aralez:chart:
+    desc: Fetch Aralez Helm chart into .cache/aralez (git clone --depth 1)
+    cmds:
+      - |
+        set -euo pipefail
+        CACHE="{{.ARALEZ_CACHE}}"
+        if [[ ! -d "$CACHE/charts/aralez" ]]; then
+          rm -rf "$CACHE"
+          git clone --depth 1 "{{.ARALEZ_REPO}}" "$CACHE"
+        fi
+        test -f "$CACHE/charts/aralez/Chart.yaml"
+        echo "chart=$CACHE/charts/aralez"
+
+  aralez:install:
+    desc: Install Aralez ingress controller (LoadBalancer on OrbStack)
+    deps: [dt:check, aralez:chart]
+    cmds:
+      - |
+        set -euo pipefail
+        helm upgrade --install "{{.ARALEZ_RELEASE}}" "{{.ARALEZ_CACHE}}/charts/aralez" \
+          --namespace "{{.ARALEZ_NAMESPACE}}" \
+          --create-namespace \
+          -f "{{.ARALEZ_VALUES}}" \
+          --wait \
+          --timeout 5m
+        kubectl -n "{{.ARALEZ_NAMESPACE}}" get deploy,svc,ingressclass
+        echo "Aralez ready. Apply DT Ingress with: task dt:ingress"
+
+  dt:ingress:
+    desc: Apply Dependency-Track API Ingress (Aralez)
+    deps: [dt:check]
+    cmds:
+      - kubectl apply -f "{{.DT_INGRESS}}"
+      - kubectl -n "{{.DT_NAMESPACE}}" get ingress dtrack-api -o wide
+
+  dt:ingress-url:
+    desc: Resolve browser-reachable API base URL via Aralez (LB or NodePort)
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        NS="{{.ARALEZ_NAMESPACE}}"
+        REL="{{.ARALEZ_RELEASE}}"
+        HOST="{{.INGRESS_HOST}}"
+        NODEPORT="$(kubectl -n "$NS" get svc "$REL" -o jsonpath='{.spec.ports[?(@.name=="http")].nodePort}' 2>/dev/null || true)"
+        IP="$(kubectl -n "$NS" get svc "$REL" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+        HN="$(kubectl -n "$NS" get svc "$REL" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+        CANDIDATES=()
+        [[ -n "$IP" ]] && CANDIDATES+=("http://${IP}")
+        [[ -n "$HN" ]] && CANDIDATES+=("http://${HN}")
+        [[ -n "$NODEPORT" ]] && CANDIDATES+=("http://127.0.0.1:${NODEPORT}")
+        CANDIDATES+=("http://${HOST}")
+        URL=""
+        for candidate in "${CANDIDATES[@]}"; do
+          if curl -fsS -o /dev/null -H "Host: ${HOST}" --connect-timeout 2 "${candidate}/api/version" \
+            || curl -fsS -o /dev/null --connect-timeout 2 "${candidate}/api/version"; then
+            URL="$candidate"
+            break
+          fi
+        done
+        if [[ -z "$URL" ]]; then
+          echo "No reachable Aralez endpoint. Is the controller up?" >&2
+          kubectl -n "$NS" get svc,pods
+          exit 1
+        fi
+        echo "API_BASE_URL=${URL}"
+        echo "Named host (optional): http://${HOST}"
+        curl -fsS -o /dev/null -w "ingress_http %{http_code}\\n" -H "Host: ${HOST}" --connect-timeout 5 "${URL}/api/version" \
+          || curl -fsS -o /dev/null -w "ingress_http %{http_code}\\n" --connect-timeout 5 "${URL}/api/version"
+
+  dt:wait:
+    desc: Wait until api-server startup/readiness probes succeed
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        NS="{{.DT_NAMESPACE}}"
+        REL="{{.DT_RELEASE}}"
+        echo "Waiting for Postgres..."
+        kubectl -n "$NS" rollout status deploy/postgres --timeout=5m
+        echo "Waiting for api-server Deployment..."
+        DEPLOY="$(kubectl -n "$NS" get deploy -l "app.kubernetes.io/instance=${REL},app.kubernetes.io/component=api-server" -o jsonpath='{.items[0].metadata.name}')"
+        kubectl -n "$NS" rollout status "deploy/${DEPLOY}" --timeout=15m
+        echo "Waiting for Ready pods..."
+        kubectl -n "$NS" wait --for=condition=Ready pod \
+          -l "app.kubernetes.io/instance=${REL},app.kubernetes.io/component=api-server" \
+          --timeout=15m
+        POD="$(kubectl -n "$NS" get pod -l "app.kubernetes.io/instance=${REL},app.kubernetes.io/component=api-server" -o jsonpath='{.items[0].metadata.name}')"
+        echo "Probing management /health/ready on pod/${POD}..."
+        kubectl -n "$NS" port-forward "pod/${POD}" "19001:9000" >/tmp/dt-pf-health.log 2>&1 &
+        PF_PID=$!
+        cleanup() { kill "$PF_PID" 2>/dev/null || true; }
+        trap cleanup EXIT
+        node scripts/probe-health.mjs \
+          --url "http://127.0.0.1:19001/health/ready" \
+          --retries 60 \
+          --interval-ms 5000
+        echo "api-server ready"
+
+  dt:forward:
+    desc: Port-forward api-server (API {{.DT_API_PORT}}, management {{.DT_MGMT_PORT}})
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        NS="{{.DT_NAMESPACE}}"
+        REL="{{.DT_RELEASE}}"
+        WEB_SVC="$(kubectl -n "$NS" get svc -l "app.kubernetes.io/instance=${REL},app.kubernetes.io/component=api-server,dependencytrack.io/role=web" -o jsonpath='{.items[0].metadata.name}')"
+        POD="$(kubectl -n "$NS" get pod -l "app.kubernetes.io/instance=${REL},app.kubernetes.io/component=api-server" -o jsonpath='{.items[0].metadata.name}')"
+        echo "Forwarding ${WEB_SVC}:8080 -> 127.0.0.1:{{.DT_API_PORT}}"
+        echo "Forwarding ${POD}:9000 -> 127.0.0.1:{{.DT_MGMT_PORT}}"
+        echo "Leave this task running"
+        kubectl -n "$NS" port-forward "svc/${WEB_SVC}" "{{.DT_API_PORT}}:8080" &
+        WEB_PF=$!
+        kubectl -n "$NS" port-forward "pod/${POD}" "{{.DT_MGMT_PORT}}:9000" &
+        MGMT_PF=$!
+        cleanup() { kill "$WEB_PF" "$MGMT_PF" 2>/dev/null || true; }
+        trap cleanup EXIT INT TERM
+        wait
+
+  dt:forward-netbird:
+    desc: Bind Aralez Ingress on 0.0.0.0:{{.DT_API_PORT}} for NetBird mesh peers
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+        ANS="{{.ARALEZ_NAMESPACE}}"
+        AREL="{{.ARALEZ_RELEASE}}"
+        HOST="{{.INGRESS_HOST}}"
+        echo "Forwarding Aralez svc/${AREL}:80 -> 0.0.0.0:{{.DT_API_PORT}} (Ingress → DT API)"
+        echo "Leave this task running; then: task dt:netbird"
+        kubectl -n "$ANS" port-forward --address 0.0.0.0 "svc/${AREL}" "{{.DT_API_PORT}}:80" &
+        PF=$!
+        trap 'kill "$PF" 2>/dev/null || true' EXIT
+        sleep 1
+        curl -fsS -o /dev/null -w "local %{http_code}\\n" -H "Host: ${HOST}" "http://127.0.0.1:{{.DT_API_PORT}}/api/version" \
+          || curl -fsS -o /dev/null -w "local %{http_code}\\n" "http://127.0.0.1:{{.DT_API_PORT}}/api/version" \
+          || echo "waiting for Aralez forward..."
+        wait
+
+  dt:netbird-proxy:
+    desc: Permanent NetBird Reverse Proxy HTTPS → Aralez :{{.DT_API_PORT}} (NETBIRD_API_TOKEN)
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+        node scripts/ensure-netbird-ingress-host.mjs
+        node scripts/expose-aralez-via-netbird.mjs --port "{{.DT_API_PORT}}"
+
+  dt:netbird:
+    desc: Ensure Aralez Host + publish via Reverse Proxy HTTPS (Fermyon) or mesh fallback
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+        command -v netbird >/dev/null || { echo "Install NetBird CLI: brew install netbirdio/tap/netbird"; exit 1; }
+        netbird status >/dev/null || netbird up
+        HOST="{{.INGRESS_HOST}}"
+        if ! curl -fsS -H "Host: ${HOST}" "http://127.0.0.1:{{.DT_API_PORT}}/api/version" >/dev/null 2>&1 \
+          && ! curl -fsS "http://127.0.0.1:{{.DT_API_PORT}}/api/version" >/dev/null 2>&1; then
+          echo "Nothing on :{{.DT_API_PORT}} serving Aralez. Start 'task dt:forward-netbird' first."
+          exit 1
+        fi
+        # Browsers / proxy upstream send Host: <peer FQDN>; add Aralez Ingress rule.
+        node scripts/ensure-netbird-ingress-host.mjs
+        node scripts/validate-netbird.mjs
+        MESH_JSON="$(node scripts/netbird-mesh-url.mjs --port "{{.DT_API_PORT}}")"
+        echo "$MESH_JSON"
+        MESH_HOST="$(node -e 'const j=JSON.parse(process.argv[1]); process.stdout.write(j.fqdn||j.ip||"")' "$MESH_JSON")"
+        if ! curl -fsS -H "Host: ${MESH_HOST}" "http://127.0.0.1:{{.DT_API_PORT}}/api/version" >/dev/null 2>&1; then
+          echo "Aralez still 502 for Host: ${MESH_HOST} after ingress patch." >&2
+          exit 1
+        fi
+        # Fermyon needs HTTPS Reverse Proxy (WireGuard to this peer). No NetBird SSO on /api.
+        if node scripts/expose-aralez-via-netbird.mjs --port "{{.DT_API_PORT}}"; then
+          exit 0
+        fi
+        MESH_URL="$(node -e 'const j=JSON.parse(process.argv[1]); process.stdout.write(j.apiUrl||"")' "$MESH_JSON")"
+        echo "Reverse Proxy not ready (enable Peer Expose + NETBIRD_API_TOKEN, or dashboard service)."
+        echo "Mesh-only (NetBird peers, NOT Fermyon SPA): ${MESH_URL}"
+        echo "ACL: deploy/dt/netbird-access-policy.json (TCP {{.DT_API_PORT}})."
+        echo "Fermyon: task dt:netbird-proxy   # then task dt:fermyon API_BASE_URL=https://..."
+        exit 1
+
+  dt:test:
+    desc: Deterministic deploy/config/probe/NetBird contract tests (no cluster required)
+    cmds:
+      - npm run test:deploy
+      - node scripts/validate-netbird.mjs --offline
+
+  router:status:
+    desc: Check Orbi connectivity via router-cli (1Password Environment)
+    cmds:
+      - ./scripts/router-with-env.sh status --format json
+
+  router:port-forward-list:
+    desc: List Orbi port-forward rules via router-cli
+    cmds:
+      - ./scripts/router-with-env.sh port-forward list --format json
+
+  router:expose-aralez:
+    desc: Port-forward WAN→Mac LAN→Aralez NodePort via router-cli (APPLY=true to write)
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        EXTRA=(--ext-port "{{.EXT_PORT | default "18080"}}")
+        if [[ -n "{{.LAN_IP | default ""}}" ]]; then
+          EXTRA+=(--lan-ip "{{.LAN_IP}}")
+        fi
+        if [[ "{{.APPLY | default "false"}}" == "true" ]]; then
+          EXTRA+=(--apply)
+        fi
+        node scripts/expose-aralez-via-router.mjs "${EXTRA[@]}"
+
+  dt:smoke:
+    desc: Smoke + route probes against a deployed SPA (BASE_URL=... [REQUIRE_API=true])
+    cmds:
+      - |
+        set -euo pipefail
+        BASE="{{.BASE_URL | default "https://dependencytrack-yhmsdrfu.fermyon.app"}}"
+        REQUIRE_API="{{.REQUIRE_API | default "false"}}"
+        EXTRA=()
+        if [[ "$REQUIRE_API" == "true" ]]; then
+          EXTRA+=(--require-api)
+        fi
+        node scripts/smoke-deploy.mjs --base-url "$BASE" "${EXTRA[@]}"
+        node scripts/validate-netbird.mjs --offline
+        SPIN_BASE_URL="$BASE" npx playwright test -c e2e/spin
+
+  dt:netbird-validate:
+    desc: Validate NetBird policy/expose contract; optional live peer + Aralez API probe
+    cmds:
+      - |
+        set -euo pipefail
+        EXTRA=()
+        if [[ "{{.PROBE_API | default "false"}}" == "true" ]]; then
+          EXTRA+=(--probe-api --port "{{.DT_API_PORT}}")
+        fi
+        if [[ "{{.OFFLINE | default "false"}}" == "true" ]]; then
+          EXTRA+=(--offline)
+        fi
+        node scripts/validate-netbird.mjs "${EXTRA[@]}"
+
+  dt:publish:
+    desc: Validate NetBird + Reverse Proxy / mesh / router URLs for Fermyon
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+        echo "== NetBird contract =="
+        node scripts/validate-netbird.mjs
+        echo ""
+        echo "== Aralez local/OrbStack URL =="
+        task dt:ingress-url
+        echo ""
+        echo "== NetBird Reverse Proxy (Fermyon HTTPS; needs NETBIRD_API_TOKEN) =="
+        node scripts/expose-aralez-via-netbird.mjs --port "{{.DT_API_PORT}}" || true
+        echo ""
+        echo "== NetBird mesh URL (peers only; not for Fermyon SPA) =="
+        if curl -fsS -H "Host: {{.INGRESS_HOST}}" "http://127.0.0.1:{{.DT_API_PORT}}/api/version" >/dev/null 2>&1 \
+          || curl -fsS "http://127.0.0.1:{{.DT_API_PORT}}/api/version" >/dev/null 2>&1; then
+          MESH_JSON="$(node scripts/netbird-mesh-url.mjs --port "{{.DT_API_PORT}}")"
+          echo "$MESH_JSON"
+        else
+          echo "Aralez not bound on :{{.DT_API_PORT}} yet. Run: task dt:forward-netbird"
+        fi
+        echo ""
+        echo "== Orbi port-forward (router-cli) dry-run =="
+        node scripts/expose-aralez-via-router.mjs --ext-port "{{.DT_API_PORT}}"
+        echo ""
+        echo "Publish options:"
+        echo "  A) Fermyon (required): task dt:forward-netbird &  task dt:netbird-proxy"
+        echo "       then: task dt:fermyon API_BASE_URL=https://<proxy.netbird.io>"
+        echo "       OIDC:  task dt:fermyon-oidc OIDC_ISSUER=... OIDC_CLIENT_ID=..."
+        echo "  B) NetBird mesh peers only (HTTP; mixed-content with Fermyon HTTPS SPA)"
+        echo "  C) Orbi WAN: task router:expose-aralez APPLY=true (still HTTP unless TLS elsewhere)"
+        echo "Do not enable NetBird Reverse Proxy SSO on the DT API service (breaks SPA XHR)."
+
+  dt:fermyon:
+    desc: Point Fermyon SPA at HTTPS API (NetBird Reverse Proxy URL)
+    cmds:
+      - |
+        set -euo pipefail
+        URL="{{.API_BASE_URL}}"
+        if [[ -z "$URL" ]]; then
+          echo "Set API_BASE_URL to the NetBird Reverse Proxy HTTPS URL:"
+          echo "  task dt:netbird-proxy"
+          echo "  task dt:fermyon API_BASE_URL=https://dtrack-api.<nonce>.<region>.proxy.netbird.io"
+          echo "Mesh http://*.netbird.cloud:18080 will fail mixed content in the Fermyon SPA."
+          exit 1
+        fi
+        case "$URL" in
+          http://*)
+            echo "Warning: HTTP api_base_url will be blocked by browsers on the HTTPS Fermyon SPA." >&2
+            ;;
+        esac
+        spin cloud variables set \
+          --app "{{.FERMYON_APP}}" \
+          "api_base_url=${URL}"
+        node scripts/spin-env.mjs upsert --name API_BASE_URL --value "$URL" --concealed=false || true
+        echo "Fermyon api_base_url set to ${URL}"
+        echo "SPA: https://dependencytrack-yhmsdrfu.fermyon.app/"
+        echo "OIDC redirect URI: https://dependencytrack-yhmsdrfu.fermyon.app/static/oidc-callback.html"
+
+  dt:yubikey-ready:
+    desc: Read-only ykman FIDO2 readiness (prefer passkey IdP login over vault passwords)
+    cmds:
+      - node scripts/yubikey-fido-ready.mjs
+
+  dt:oidc-idp-proxy:
+    desc: Ensure Casdoor IdP is publicly reachable over HTTPS (discovery) or NetBird-expose local port
+    cmds:
+      - |
+        set -euo pipefail
+        export OIDC_ISSUER="{{.OIDC_ISSUER | default ""}}"
+        export OIDC_IDP_PORT="{{.OIDC_IDP_PORT | default "8000"}}"
+        export OIDC_IDP_SUBDOMAIN="{{.OIDC_IDP_SUBDOMAIN | default "casdoor"}}"
+        node scripts/expose-oidc-idp-via-netbird.mjs
+
+  dt:casdoor-up:
+    desc: Apply Casdoor manifests, NetBird-publish HTTPS IdP, verify OIDC discovery
+    cmds:
+      - |
+        set -euo pipefail
+        export NETBIRD_API_TOKEN="{{.NETBIRD_API_TOKEN | default ""}}"
+        if [[ -z "${NETBIRD_API_TOKEN}" ]]; then
+          export NETBIRD_API_TOKEN="$(op environment secret get NETBIRD_API_TOKEN --environment=lhcdahtskuamop2hzp6vo7tfje --reveal --format=json | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])')"
+        fi
+        export CASDOOR_PUBLIC_URL="{{.CASDOOR_PUBLIC_URL | default "https://casdoor.eu1.netbird.services"}}"
+        node scripts/bootstrap-casdoor-idp.mjs
+
+  dt:casdoor-forward:
+    desc: Bind Casdoor Service on 0.0.0.0:8000 for NetBird Reverse Proxy IdP
+    cmds:
+      - |
+        set -euo pipefail
+        pkill -f 'port-forward.*casdoor.*8000' 2>/dev/null || true
+        kubectl -n casdoor port-forward --address 0.0.0.0 svc/casdoor 8000:8000
+
+  dt:probe-login:
+    desc: Authenticated API probe (login/force-change or X-Api-Key → self + projects)
+    cmds:
+      - |
+        set -euo pipefail
+        export API_BASE_URL="{{.API_BASE_URL | default "https://dtrack-api.eu1.netbird.services"}}"
+        node scripts/probe-dt-login.mjs --api-base-url "$API_BASE_URL"
+
+  dt:cli:
+    desc: Dependency-Track lab CLI (probe|version|login|self|projects)
+    cmds:
+      - node scripts/dtrack-cli.mjs {{.CLI_ARGS}}
+
+  dt:harden:
+    desc: CKS-ish NetworkPolicies + Ingress + Helm CORS allowlist (Fermyon origin only)
+    deps: [dt:check]
+    cmds:
+      - kubectl apply -f deploy/dt/networkpolicy.yaml
+      - kubectl apply -f "{{.DT_INGRESS}}"
+      - task: dt:install
+      - |
+        set -euo pipefail
+        node scripts/ensure-netbird-ingress-host.mjs || true
+        node scripts/ensure-netbird-ingress-host.mjs --host dtrack-api.eu1.netbird.services || true
+        echo "Hardening applied (NetPol + Ingress + CORS allowlist)."
+
+  dt:oidc-apply:
+    desc: Apply DT OIDC Secret + Fermyon oidc_* (OIDC_ISSUER + OIDC_CLIENT_ID; YubiKey on IdP)
+    deps: [dt:check]
+    cmds:
+      - |
+        set -euo pipefail
+        export OIDC_ISSUER="{{.OIDC_ISSUER | default ""}}"
+        export OIDC_CLIENT_ID="{{.OIDC_CLIENT_ID | default ""}}"
+        export OIDC_SCOPE="{{.OIDC_SCOPE | default "openid profile email"}}"
+        export OIDC_FLOW="{{.OIDC_FLOW | default "code"}}"
+        export OIDC_LOGIN_BUTTON_TEXT="{{.OIDC_LOGIN_BUTTON_TEXT | default "Sign in with SSO"}}"
+        export DT_NAMESPACE="{{.DT_NAMESPACE}}"
+        if [[ -z "$OIDC_ISSUER" || -z "$OIDC_CLIENT_ID" ]]; then
+          echo "Pass a live IdP (not vault passwords):"
+          echo "  task dt:oidc-apply OIDC_ISSUER=https://YOUR.clerk.accounts.dev OIDC_CLIENT_ID=..."
+          echo "Register redirect: https://dependencytrack-yhmsdrfu.fermyon.app/static/oidc-callback.html"
+          echo "YubiKey: task dt:yubikey-ready then register passkey on the IdP."
+          exit 1
+        fi
+        node scripts/configure-dt-oidc.mjs
+        node scripts/spin-env.mjs upsert --name OIDC_ISSUER --value "$OIDC_ISSUER" --concealed=false || true
+        node scripts/spin-env.mjs upsert --name OIDC_CLIENT_ID --value "$OIDC_CLIENT_ID" --concealed=false || true
+
+  dt:fermyon-oidc:
+    desc: Alias for dt:oidc-apply (Spin + DT Secret); print IdP redirect URI
+    cmds:
+      - task: dt:oidc-apply
+
+  dt:up:
+    desc: Install DT + Aralez Ingress on OrbStack and wait until probes pass
+    cmds:
+      - task: dt:install
+      - task: dt:wait
+      - task: aralez:install
+      - task: dt:ingress
+      - task: dt:ingress-url
+      - |
+        echo ""
+        echo "Dependency-Track apiserver is ready behind Aralez Ingress."
+        echo "Next (pick a publish path):"
+        echo "  task dt:publish"
+        echo "  Fermyon: task dt:forward-netbird & task dt:netbird-proxy"
+        echo "           task dt:fermyon API_BASE_URL=https://<proxy>"
+        echo "           task dt:fermyon-oidc OIDC_ISSUER=... OIDC_CLIENT_ID=..."
+  dt:down:
+    desc: Uninstall the Helm release and delete the namespace
+    deps: [dt:check]
+    cmds:
+      - helm uninstall "{{.DT_RELEASE}}" --namespace "{{.DT_NAMESPACE}}" || true
+      - kubectl delete namespace "{{.DT_NAMESPACE}}" --wait=false || true

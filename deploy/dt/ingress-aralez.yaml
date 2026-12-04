@@ -1,0 +1,30 @@
+# Dependency-Track apiserver Ingress for Aralez.
+# Docs: https://aralez.rs/docs/kubernetes/
+# CORS is enforced by DT_CORS_* on the apiserver — do not mirror Access-Control-Allow-Origin:* here.
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dtrack-api
+  namespace: dtrack
+  labels:
+    app.kubernetes.io/name: dependency-track
+    app.kubernetes.io/component: api-server
+  annotations:
+    aralez.rs/rate_limit: '200'
+    aralez.rs/x4xx_limit: '50'
+    aralez.rs/server_headers: '["X-Forwarded-Proto:https","X-Content-Type-Options:nosniff","X-Frame-Options:DENY","Referrer-Policy:no-referrer"]'
+spec:
+  ingressClassName: aralez
+  rules:
+    - host: dtrack-api.orb.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dtrack-dependency-track-api-server
+                port:
+                  number: 8080
+    # Mesh / Peer Expose hosts are added by scripts/ensure-netbird-ingress-host.mjs

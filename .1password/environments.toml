@@ -1,0 +1,4 @@
+# 1Password Environments — project mounts / validation scope
+# Environment: FERMYON_CLOUD (lhcdahtskuamop2hzp6vo7tfje)
+# Disable mount validation until a local .env FIFO is intentionally mounted.
+mount_paths = []

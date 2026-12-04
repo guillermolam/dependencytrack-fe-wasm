@@ -1,43 +1,89 @@
+#:schema https://schemas.spinframework.dev/spin/manifest-v2/latest.json
+
+# Pattern aligned with Fermyon examples (e.g. fermyon/spin-kv-explorer):
+# labeled stores, variables, fileserver URL+digest, explicit outbound hosts.
 spin_manifest_version = 2
 
 [application]
 name = "dependencytrack"
-version = "0.1.0"
+version = "5.2.0"
 authors = ["guillermolam"]
-description = "Dependency-Track Frontend on Spin"
+description = "Dependency-Track Frontend on Spin (Fermyon Cloud)"
 
-# Dynamic runtime configuration (override via `spin deploy --variable` or Fermyon Cloud UI)
+[application.trigger.http]
+base = "/"
+
+# On Fermyon Cloud set api_base_url to the Podman apiserver ingress URL.
+# Empty api_base_url → browser same-origin /api (local spin up + api-proxy only).
+# Fermyon Starter/Growth: 500 outbound req/hour — do not proxy production API traffic.
 [variables]
-api_base_url = { default = "http://localhost:8085" }
+api_base_url = { default = "" }
+api_with_credentials = { default = "false" }
 oidc_issuer = { default = "" }
 oidc_client_id = { default = "" }
 oidc_scope = { default = "openid profile email" }
 oidc_flow = { default = "code" }
 oidc_login_button_text = { default = "" }
+feature_flags = { default = "{\"GLOBAL_POLICY_VIOLATION_AUDIT\":true,\"GLOBAL_VULNERABILITY_AUDIT\":true}" }
+backend_base_url = { default = "http://127.0.0.1:18080" }
 
-# 1. Intercept /config.json to serve dynamic environment settings
 [[trigger.http]]
-route = "/config.json"
+id = "trigger-config"
+route = "/static/config.json"
 component = "config"
 
-# 2. Serve the compiled Vite SPA for all other routes
 [[trigger.http]]
+id = "trigger-api-proxy"
+route = "/api/..."
+component = "api-proxy"
+
+[[trigger.http]]
+id = "trigger-frontend"
 route = "/..."
 component = "frontend"
 
 [component.config]
-source = "config-handler/target/wasm32-wasip2/release/config_handler.wasm"
+source = "config-handler/dist/config-handler.wasm"
+exclude_files = ["**/node_modules"]
+# Tiny Spin-owned metadata (not DT domain data) — same label pattern as spin-kv-explorer.
+key_value_stores = ["default"]
 
 [component.config.variables]
 api_base_url = "{{ api_base_url }}"
+api_with_credentials = "{{ api_with_credentials }}"
 oidc_issuer = "{{ oidc_issuer }}"
 oidc_client_id = "{{ oidc_client_id }}"
 oidc_scope = "{{ oidc_scope }}"
 oidc_flow = "{{ oidc_flow }}"
 oidc_login_button_text = "{{ oidc_login_button_text }}"
+feature_flags = "{{ feature_flags }}"
+
+[component.config.build]
+command = ["npm ci", "npm run build"]
+workdir = "config-handler"
+watch = ["src/**/*.js", "package.json"]
+
+[component.api-proxy]
+source = "api-proxy/dist/api-proxy.wasm"
+exclude_files = ["**/node_modules"]
+# Tighten for production ingress; wildcards kept for local Netbird/hostnames during bring-up.
+allowed_outbound_hosts = [
+  "http://127.0.0.1:18080",
+  "http://localhost:18080",
+  "http://*:*",
+  "https://*:*",
+]
+
+[component.api-proxy.variables]
+backend_base_url = "{{ backend_base_url }}"
+
+[component.api-proxy.build]
+command = ["npm ci", "npm run build"]
+workdir = "api-proxy"
+watch = ["src/**/*.js", "package.json"]
 
 [component.frontend]
-source = { url = "https://github.com", digest = "sha256:ef88708817e107bf49985c7cefe4dd1f199bf26f6727819183d5c996baa3d148" }
+source = { url = "https://github.com/spinframework/spin-fileserver/releases/download/v0.3.0/spin_static_fs.wasm", digest = "sha256:ef88708817e107bf49985c7cefe4dd1f199bf26f6727819183d5c996baa3d148" }
 files = [{ source = "dist", destination = "/" }]
 environment = { FALLBACK_PATH = "index.html" }
 

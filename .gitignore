@@ -4,8 +4,7 @@ node_modules
 /bom.*
 
 # local env files
-.env.local
-.env.*.local
+*.env*
 
 # Log files
 npm-debug.log*
@@ -25,3 +24,15 @@ npm-debug.log*
 # Playwright
 /e2e/test-results/
 /e2e/playwright-report/
+
+# Local Helm chart clones / caches
+.cache/
+
+# Spin / Wasm
+.spin/
+config-handler/build/
+config-handler/dist/
+config-handler/node_modules/
+api-proxy/build/
+api-proxy/dist/
+api-proxy/node_modules/

@@ -1,0 +1,126 @@
+name: Spin Deploy
+
+on:
+  push:
+    branches:
+      - 'main'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: spin-deploy-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build and deploy to Fermyon Cloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up NodeJs
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # tag=v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Deterministic deploy + NetBird contract tests
+        run: |
+          npm run test:deploy
+          node scripts/validate-netbird.mjs --offline
+
+      - name: Setup Spin
+        uses: fermyon/actions/spin/setup@8849a6c41270af8e9f60f371982eddf33b8e35c9 # tag=v1.0.12
+        with:
+          plugins: cloud
+
+      - name: Build Spin app
+        run: spin build
+
+      # Non-interactive link (same idea as spin cloud deploy --link).
+      # Creates the KV store on first deploy if it does not exist.
+      - name: Deploy to Fermyon Cloud
+        id: deploy
+        env:
+          FERMYON_CLOUD_TOKEN: ${{ secrets.FERMYON_CLOUD_TOKEN }}
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          API_WITH_CREDENTIALS: ${{ vars.API_WITH_CREDENTIALS }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+          OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
+          OIDC_SCOPE: ${{ vars.OIDC_SCOPE }}
+          OIDC_FLOW: ${{ vars.OIDC_FLOW }}
+          OIDC_LOGIN_BUTTON_TEXT: ${{ vars.OIDC_LOGIN_BUTTON_TEXT }}
+          FEATURE_FLAGS: ${{ vars.FEATURE_FLAGS }}
+          BACKEND_BASE_URL: ${{ vars.BACKEND_BASE_URL }}
+        run: |
+          set -euo pipefail
+          spin cloud login --token "${FERMYON_CLOUD_TOKEN}"
+          OUTPUT="$(spin cloud deploy \
+            --link 'kv:default=dependencytrack-kv' \
+            --variable "api_base_url=${API_BASE_URL:-}" \
+            --variable "api_with_credentials=${API_WITH_CREDENTIALS:-false}" \
+            --variable "oidc_issuer=${OIDC_ISSUER:-}" \
+            --variable "oidc_client_id=${OIDC_CLIENT_ID:-}" \
+            --variable "oidc_scope=${OIDC_SCOPE:-openid profile email}" \
+            --variable "oidc_flow=${OIDC_FLOW:-code}" \
+            --variable "oidc_login_button_text=${OIDC_LOGIN_BUTTON_TEXT:-}" \
+            --variable "feature_flags=${FEATURE_FLAGS:-{\"GLOBAL_POLICY_VIOLATION_AUDIT\":true,\"GLOBAL_VULNERABILITY_AUDIT\":true}}" \
+            --variable "backend_base_url=${BACKEND_BASE_URL:-http://127.0.0.1:18080}")"
+          printf '%s\n' "${OUTPUT}"
+          APP_URL="$(printf '%s\n' "${OUTPUT}" | sed -nE 's|.*https://([^ ]+\.fermyon\.app).*|https://\1|p' | head -n1)"
+          if [[ -z "${APP_URL}" ]]; then
+            echo "Failed to parse Fermyon app URL from deploy output" >&2
+            exit 1
+          fi
+          echo "app-url=${APP_URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish app URL
+        run: |
+          echo "Deployed to ${APP_URL}"
+          echo "### Fermyon deploy" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- App URL: ${APP_URL}" >> "${GITHUB_STEP_SUMMARY}"
+        env:
+          APP_URL: ${{ steps.deploy.outputs.app-url }}
+
+      - name: Smoke probes (fail on 4xx/5xx)
+        id: smoke
+        env:
+          APP_URL: ${{ steps.deploy.outputs.app-url }}
+          REQUIRE_API: ${{ vars.SMOKE_REQUIRE_API }}
+        run: |
+          set -euo pipefail
+          REQUIRE_API="${REQUIRE_API:-true}"
+          EXTRA=()
+          if [[ "${REQUIRE_API}" == "true" ]]; then
+            EXTRA+=(--require-api)
+          fi
+          node scripts/smoke-deploy.mjs --base-url "${APP_URL}" "${EXTRA[@]}" | tee /tmp/smoke.json
+          echo "ok=true" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### Smoke probes"
+            echo "\`\`\`json"
+            cat /tmp/smoke.json
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: NetBird contract validation (offline in CI)
+        run: node scripts/validate-netbird.mjs --offline
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Route integration tests against deployed SPA
+        env:
+          SPIN_BASE_URL: ${{ steps.deploy.outputs.app-url }}
+          CI: 'true'
+        run: npx playwright test -c e2e/spin

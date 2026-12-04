@@ -1,0 +1,78 @@
+# Read by: kubectl apply (Taskfile dt:harden).
+# Effect: default-deny in dtrack; allow apiserver↔postgres + DNS/HTTPS egress.
+# Secrets: none.
+# User: "CKS certification level secure" + OIDC/YubiKey instead of vault passwords.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: dtrack
+  labels:
+    app.kubernetes.io/part-of: dependency-track
+spec:
+  podSelector: {}
+  policyTypes: ['Ingress', 'Egress']
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-apiserver
+  namespace: dtrack
+  labels:
+    app.kubernetes.io/part-of: dependency-track
+    app.kubernetes.io/component: api-server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: api-server
+  policyTypes: ['Ingress', 'Egress']
+  ingress:
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres
+  namespace: dtrack
+  labels:
+    app.kubernetes.io/part-of: dependency-track
+    app.kubernetes.io/component: postgres
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: postgres
+  policyTypes: ['Ingress', 'Egress']
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-server
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
