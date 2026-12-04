@@ -1,0 +1,282 @@
+# Casdoor IdP for Dependency-Track (full UI + OIDC).
+# Readers: kubectl apply / scripts/bootstrap-casdoor-idp.mjs / task dt:casdoor-up
+# Effect: Postgres + Casdoor in ns casdoor; origin set to NetBird public HTTPS.
+# Secrets: not in this file — bootstrap creates them from env / generated values.
+# User goal: Casdoor fully functional, available, hardened, configured.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: casdoor
+  labels:
+    app.kubernetes.io/part-of: dependencytrack-lab
+    app.kubernetes.io/name: casdoor
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: casdoor-postgres
+  namespace: casdoor
+  labels:
+    app.kubernetes.io/name: casdoor-postgres
+spec:
+  selector:
+    app.kubernetes.io/name: casdoor-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: casdoor-postgres
+  namespace: casdoor
+  labels:
+    app.kubernetes.io/name: casdoor-postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: casdoor-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: casdoor-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16.6-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: casdoor
+            - name: POSTGRES_USER
+              value: casdoor
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: casdoor-db
+                  key: password
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "casdoor", "-d", "casdoor"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: casdoor-app-conf
+  namespace: casdoor
+  labels:
+    app.kubernetes.io/name: casdoor
+data:
+  app.conf: |
+    appname = casdoor
+    httpport = 8000
+    runmode = prod
+    SessionOn = true
+    copyrequestbody = true
+    driverName = postgres
+    dataSourceName = "user=casdoor password=${DB_PASSWORD} host=casdoor-postgres port=5432 sslmode=disable dbname=casdoor"
+    dbName = casdoor
+    redisEndpoint =
+    defaultStorageProvider =
+    isCloudIntranet = false
+    authState = "casdoor"
+    socks5Proxy =
+    verificationCodeTimeout = 10
+    initScore = 0
+    logPostOnly = true
+    origin = "https://casdoor.eu1.netbird.services"
+    enableGzip = true
+    enableErrorMask = true
+    inactiveTimeoutMinutes = 30
+    ldapServerPort = 10389
+    isDemoMode = false
+    logConfig = {"adapter":"console"}
+    initDataFile = /init-data/init_data.json
+    initDataMerge = true
+    initDataWatchInterval = 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: casdoor
+  namespace: casdoor
+  labels:
+    app.kubernetes.io/name: casdoor
+spec:
+  selector:
+    app.kubernetes.io/name: casdoor
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: casdoor
+  namespace: casdoor
+  labels:
+    app.kubernetes.io/name: casdoor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: casdoor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: casdoor
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: render-conf
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              sed "s|\${DB_PASSWORD}|${DB_PASSWORD}|g" /conf-template/app.conf > /conf/app.conf
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: casdoor-db
+                  key: password
+          volumeMounts:
+            - name: conf-template
+              mountPath: /conf-template
+              readOnly: true
+            - name: conf
+              mountPath: /conf
+      containers:
+        - name: casdoor
+          image: casbin/casdoor:v1.914.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: conf
+              mountPath: /conf
+              readOnly: true
+            - name: init-data
+              mountPath: /init-data
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 40
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: conf-template
+          configMap:
+            name: casdoor-app-conf
+        - name: conf
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: init-data
+          secret:
+            secretName: casdoor-init-data
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: casdoor-default-deny-ingress
+  namespace: casdoor
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 5432
+    # kubelet probes + same-ns
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: casdoor-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Public HTTPS for NetBird reverse-proxy health / JWKS fetch peers not needed outbound
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
