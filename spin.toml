@@ -1,0 +1,45 @@
+spin_manifest_version = 2
+
+[application]
+name = "dependencytrack"
+version = "0.1.0"
+authors = ["guillermolam"]
+description = "Dependency-Track Frontend on Spin"
+
+# Dynamic runtime configuration (override via `spin deploy --variable` or Fermyon Cloud UI)
+[variables]
+api_base_url = { default = "http://localhost:8085" }
+oidc_issuer = { default = "" }
+oidc_client_id = { default = "" }
+oidc_scope = { default = "openid profile email" }
+oidc_flow = { default = "code" }
+oidc_login_button_text = { default = "" }
+
+# 1. Intercept /config.json to serve dynamic environment settings
+[[trigger.http]]
+route = "/config.json"
+component = "config"
+
+# 2. Serve the compiled Vite SPA for all other routes
+[[trigger.http]]
+route = "/..."
+component = "frontend"
+
+[component.config]
+source = "config-handler/target/wasm32-wasip2/release/config_handler.wasm"
+
+[component.config.variables]
+api_base_url = "{{ api_base_url }}"
+oidc_issuer = "{{ oidc_issuer }}"
+oidc_client_id = "{{ oidc_client_id }}"
+oidc_scope = "{{ oidc_scope }}"
+oidc_flow = "{{ oidc_flow }}"
+oidc_login_button_text = "{{ oidc_login_button_text }}"
+
+[component.frontend]
+source = { url = "https://github.com", digest = "sha256:ef88708817e107bf49985c7cefe4dd1f199bf26f6727819183d5c996baa3d148" }
+files = [{ source = "dist", destination = "/" }]
+environment = { FALLBACK_PATH = "index.html" }
+
+[component.frontend.build]
+command = "npm ci && npm run build"
